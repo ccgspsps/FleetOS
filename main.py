@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from fastapi import WebSocket, WebSocketDisconnect, Query
 import json
+import intelligence as ai, operations as ops
 
 
 def connect():
@@ -64,6 +65,7 @@ def seed():
 def initialize():
     seed()
     with closing(connect()) as db, db, db.cursor() as cur:
+        ai.schema(cur)
         cur.execute(
             """CREATE TABLE IF NOT EXISTS telemetry(
         vehicle_id text REFERENCES vehicles(id), sampled_at timestamptz NOT NULL,
@@ -138,12 +140,19 @@ def tick(previous):
                 if (now - datetime.fromisoformat(v["timestamp"])).total_seconds() >= 12:
                     v.update(status="Offline", connectivity="Offline", speed=0)
             else:
+                if v.get("label") == ai.faults[0]:
+                    v["battery_temp"] = 35
                 advance(v, now)
-                samples.append((v["id"], now, json.dumps(v)))
             current.append(v)
+        ai.detect(cur, current, previous, now)
+        ops.advance_jobs(cur)
+        for v in current:
+            if v["timestamp"] == now.isoformat():
+                samples.append((v["id"], now, json.dumps(v)))
         execute_values(cur, "INSERT INTO telemetry VALUES %s", samples, page_size=500)
         cur.execute(
-            "DELETE FROM telemetry WHERE sampled_at < now()-interval '30 minutes'"
+            "DELETE FROM telemetry WHERE sampled_at < now()-%s*interval '1 minute'",
+            (int(os.getenv("RETENTION", 30)),),
         )
     return current, now.isoformat()
 
@@ -208,6 +217,17 @@ def history(vehicle_id: str, limit: int = Query(60, ge=1, le=360)):
 
 @app.websocket("/stream")
 async def stream(ws: WebSocket, vehicle_id: str = ""):
+    from urllib.parse import urlparse
+
+    origin = ws.headers.get("origin")
+    if origin and urlparse(origin).hostname not in (
+        ws.url.hostname,
+        "localhost",
+        "127.0.0.1",
+        os.getenv("RAILWAY_PUBLIC_DOMAIN"),
+    ):
+        await ws.close(code=1008)
+        return
     await ws.accept()
     last = None
     try:
@@ -232,3 +252,93 @@ async def stream(ws: WebSocket, vehicle_id: str = ""):
 
 if __name__ == "__main__":
     seed()
+
+from fastapi import Header, Request
+from fastapi.responses import JSONResponse
+from collections import Counter
+import time
+from fastapi.staticfiles import StaticFiles
+
+window = 0
+counts = Counter()
+
+
+@app.middleware("http")
+async def throttle(req: Request, next_call):
+    global window
+    if req.method == "GET" and req.url.path.endswith("/vehicles"):
+        minute = int(time.monotonic() // 60)
+        if minute != window:
+            window = minute
+            counts.clear()
+        counts["reads"] += 1
+        if counts["reads"] > 180:
+            return JSONResponse({"detail": "Read limit reached"}, 429)
+    if req.method == "POST":
+        minute = int(time.monotonic() // 60)
+        if minute != window:
+            window = minute
+            counts.clear()
+        group = req.url.path
+        if group in ("/ask", "/session", "/operations"):
+            if not req.headers.get("content-type", "").startswith("application/json"):
+                return JSONResponse({"detail": "JSON only"}, 415)
+            if (
+                not req.headers.get("content-length", "").isdigit()
+                or int(req.headers["content-length"]) > 2048
+            ):
+                return JSONResponse({"detail": "Request too large"}, 413)
+            counts[group] += 1
+            if counts[group] > ({"/ask": 20, "/session": 40, "/operations": 60}[group]):
+                return JSONResponse(
+                    {"detail": "Demo limit reached. Retry next minute."}, 429
+                )
+    return await next_call(req)
+
+
+@app.get("/alerts")
+def alerts(vehicle: str = Query(None, pattern="^EV-[0-9]{4}$")):
+    with closing(connect()) as db, db.cursor() as c:
+        return ai.incidents(c, vehicle)
+
+
+@app.post("/ask")
+def ask(q: ai.Question):
+    with closing(connect()) as db, db.cursor() as c:
+        db.set_session(readonly=True)
+        c.execute("SET LOCAL statement_timeout='2s'")
+        return ai.answer(c, app.state.rows, q.text)
+
+
+@app.post("/session")
+def session():
+    with closing(connect()) as db, db, db.cursor() as c:
+        return {"token": ops.create(c)}
+
+
+@app.get("/operations")
+def read_ops(x_session: str = Header("")):
+    with closing(connect()) as db, db.cursor() as c:
+        return ops.state(c, x_session, app.state.rows)
+
+
+@app.post("/operations")
+def write_ops(action: ops.Action, x_session: str = Header("")):
+    with closing(connect()) as db, db, db.cursor() as c:
+        return ops.state(c, x_session, app.state.rows, action)
+
+
+@app.get("/health")
+async def health():
+    return {
+        "vehicles": len(app.state.rows),
+        "sample": app.state.time,
+        "openai": bool(os.getenv("OPENAI_API_KEY")),
+    }
+
+
+if os.path.isfile("out/index.html"):
+    site = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    site.state = app.state
+    site.mount("/api", app)
+    site.mount("/", StaticFiles(directory="out", html=True))

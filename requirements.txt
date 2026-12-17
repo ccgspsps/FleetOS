@@ -2,3 +2,5 @@ fastapi==0.128.8
 uvicorn==0.39.0
 psycopg2-binary==2.9.12
 websockets==15.0.1
+scikit-learn==1.6.1
+httpx==0.28.1
