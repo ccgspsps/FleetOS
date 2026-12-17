@@ -1,4 +1,5 @@
 "use client";
+import Studio from "./Studio";
 import { useState, useEffect, useRef, useMemo } from "react";
 import {
   Layers,
@@ -73,12 +74,14 @@ export default function Dashboard() {
     [rows, filter, q],
   );
   const chosen = visible.find((v) => v.id === id);
+  const [view, setView] = useState("");
   const [target, setTarget] = useState("");
   const [link, setLink] = useState("Connecting");
   const latest = useRef<V[]>([]);
   latest.current = visible;
   const focused = useRef("");
   useEffect(() => {
+    setView(new URLSearchParams(location.search).get("view") || "");
     setTarget(new URLSearchParams(location.search).get("vehicle") || "");
   }, []);
   useEffect(() => {
@@ -149,10 +152,10 @@ export default function Dashboard() {
   }
 
   useEffect(() => {
-    if (target || list || !ref.current) return;
+    if (view || target || list || !ref.current) return;
     let cancelled = false;
     import("maplibre-gl").then((gl) => {
-      if (cancelled) return;
+      if (cancelled || !ref.current) return;
       const m = (map.current = new gl.Map({
         container: ref.current!,
         center: [-112.04, 33.47],
@@ -208,7 +211,7 @@ export default function Dashboard() {
       map.current?.remove();
       map.current = null;
     };
-  }, [list, target]);
+  }, [list, target, view]);
   useEffect(() => {
     map.current
       ?.getSource<import("maplibre-gl").GeoJSONSource>("fleet")
@@ -235,6 +238,8 @@ export default function Dashboard() {
       remove();
     };
   }, [chosen, list, visible]);
+  if (view === "operations" || view === "alerts")
+    return <Studio mode={view} rows={rows} />;
   if (target)
     return (
       <Diagnostics
@@ -259,6 +264,8 @@ export default function Dashboard() {
             <List />
             Vehicles
           </button>
+          <a href="/?view=alerts">Alerts</a>
+          <a href="/?view=operations">Operations</a>
         </nav>
         <small>● {link} · Simulation</small>
       </header>
