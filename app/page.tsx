@@ -21,6 +21,14 @@ const colors = {
   Offline: "#81889a",
 };
 type V = {
+  timestamp: string;
+  connectivity: string;
+  battery_temp: number;
+  motor_temp: number;
+  tire_psi: number;
+  ac: boolean;
+  windows: string;
+  software: string;
   id: string;
   model: string;
   status: keyof typeof colors;
@@ -65,6 +73,66 @@ export default function Dashboard() {
     [rows, filter, q],
   );
   const chosen = visible.find((v) => v.id === id);
+  const [target, setTarget] = useState("");
+  const [link, setLink] = useState("Connecting");
+  const latest = useRef<V[]>([]);
+  latest.current = visible;
+  const focused = useRef("");
+  useEffect(() => {
+    setTarget(new URLSearchParams(location.search).get("vehicle") || "");
+  }, []);
+  useEffect(() => {
+    let stopped = false,
+      ws: WebSocket,
+      retry: number,
+      timer: number;
+    function start() {
+      ws = new WebSocket(
+        (location.protocol === "https:" ? "wss://" : "ws://") +
+          location.host +
+          "/api/stream" +
+          (target ? "?vehicle_id=" + encodeURIComponent(target) : ""),
+      );
+      function watch() {
+        clearTimeout(timer);
+        timer = window.setTimeout(() => ws.close(), 12500);
+      }
+      watch();
+      ws.onmessage = (e) => {
+        if (stopped || !navigator.onLine) return;
+        const message = JSON.parse(e.data);
+        if (Date.now() - Date.parse(message.timestamp) > 12000) {
+          ws.close();
+          return;
+        }
+        watch();
+        setRows(message.vehicles);
+        setLink("Live");
+        loading(false);
+        fail(false);
+      };
+      ws.onclose = () => {
+        clearTimeout(timer);
+        if (!stopped) {
+          setLink("Reconnecting");
+          retry = window.setTimeout(start, 1500);
+        }
+      };
+    }
+    const offline = () => {
+      setLink("Reconnecting");
+      ws.close();
+    };
+    window.addEventListener("offline", offline);
+    start();
+    return () => {
+      window.removeEventListener("offline", offline);
+      stopped = true;
+      clearTimeout(timer);
+      clearTimeout(retry);
+      ws.close();
+    };
+  }, [target]);
   function refresh() {
     loading(true);
     fetch("/api/vehicles", { cache: "no-store" })
@@ -79,9 +147,9 @@ export default function Dashboard() {
       .catch(() => fail(true))
       .finally(() => loading(false));
   }
-  useEffect(refresh, []);
+
   useEffect(() => {
-    if (list || !ref.current) return;
+    if (target || list || !ref.current) return;
     let cancelled = false;
     import("maplibre-gl").then((gl) => {
       if (cancelled) return;
@@ -114,7 +182,7 @@ export default function Dashboard() {
       }));
       m.addControl(new gl.NavigationControl({ showCompass: false }));
       m.on("load", () => {
-        m.addSource("fleet", { type: "geojson", data: points(visible) });
+        m.addSource("fleet", { type: "geojson", data: points(latest.current) });
         m.addLayer({
           id: "cars",
           type: "circle",
@@ -140,7 +208,12 @@ export default function Dashboard() {
       map.current?.remove();
       map.current = null;
     };
-  }, [list, visible]);
+  }, [list, target]);
+  useEffect(() => {
+    map.current
+      ?.getSource<import("maplibre-gl").GeoJSONSource>("fleet")
+      ?.setData(points(visible));
+  }, [visible]);
   useEffect(() => {
     if (!chosen || list) return;
     let cancelled = false,
@@ -153,13 +226,23 @@ export default function Dashboard() {
       el.className = "ring";
       const marker = new gl.Marker({ element: el }).setLngLat(center).addTo(m);
       remove = () => marker.remove();
-      m.easeTo({ center, zoom: Math.max(m.getZoom(), 10), duration: 450 });
+      if (focused.current !== chosen.id)
+        m.easeTo({ center, zoom: Math.max(m.getZoom(), 10), duration: 450 });
+      focused.current = chosen.id;
     });
     return () => {
       cancelled = true;
       remove();
     };
   }, [chosen, list, visible]);
+  if (target)
+    return (
+      <Diagnostics
+        v={rows.find((v) => v.id === target)}
+        link={link}
+        id={target}
+      />
+    );
   return (
     <>
       <header>
@@ -177,9 +260,12 @@ export default function Dashboard() {
             Vehicles
           </button>
         </nav>
-        <small>Simulation</small>
+        <small>● {link} · Simulation</small>
       </header>
       <main>
+        {link !== "Live" && (
+          <p role="status">{link} to telemetry · Data may be stale</p>
+        )}
         <section>
           <div>
             <h1>Fleet overview</h1>
@@ -277,6 +363,9 @@ export default function Dashboard() {
             </section>
             {chosen ? (
               <div className="details">
+                <a className="inspect" href={"/?vehicle=" + chosen.id}>
+                  View diagnostics ↗
+                </a>
                 <h1>{chosen.id}</h1>
                 <strong style={{ color: colors[chosen.status] }}>
                   ● {chosen.status}
@@ -329,6 +418,163 @@ export default function Dashboard() {
             )}
           </aside>
         </div>
+      </main>
+    </>
+  );
+}
+
+function Diagnostics({ v, link, id }: { v?: V; link: string; id: string }) {
+  const [history, setHistory] = useState<V[]>([]);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch("/api/vehicles/" + encodeURIComponent(id) + "/history", {
+      cache: "no-store",
+      signal: controller.signal,
+    })
+      .then((r) => {
+        if (!r.ok) throw Error();
+        return r.json();
+      })
+      .then((data) => {
+        setHistory(data);
+        setFailed(false);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setFailed(true);
+      });
+    return () => controller.abort();
+  }, [id, v?.timestamp]);
+  return (
+    <>
+      <header>
+        <strong>
+          <Layers />
+          FleetOS
+        </strong>
+        <a href="/">← Fleet overview</a>
+        <small>● {link} · Simulation</small>
+      </header>
+      <main className="diagnostics">
+        {link !== "Live" && (
+          <p role="status">{link} to telemetry · Data may be stale</p>
+        )}
+        {!v ? (
+          <h2>
+            {link === "Live" ? "Unknown vehicle" : "Waiting for telemetry"}
+          </h2>
+        ) : (
+          <>
+            <section>
+              <div>
+                <h1>
+                  {id} · {v.model}
+                </h1>
+                <span>
+                  {v.city}, AZ · {v.lat}, {v.lon}
+                </span>
+              </div>
+              <div>
+                <strong style={{ color: colors[v.status] }}>
+                  ● {v.status} · {v.connectivity}
+                </strong>
+                <span>
+                  Last report {new Date(v.timestamp).toLocaleTimeString()}
+                </span>
+              </div>
+            </section>
+            <div className="signals">
+              {Object.entries({
+                "Tire pressure": v.tire_psi + " psi",
+                "Air conditioning": v.ac ? "On" : "Off",
+                Windows: v.windows,
+                Software: v.software,
+              }).map(([k, val]) => (
+                <div key={k}>
+                  <span>{k}</span>
+                  <b>{val}</b>
+                </div>
+              ))}
+            </div>
+            <section>
+              <h2>Telemetry history</h2>
+              <span>
+                {failed
+                  ? "History unavailable"
+                  : history.length + " samples · 5 s target"}
+              </span>
+            </section>
+            <div className="plots">
+              {(
+                ["speed", "battery", "battery_temp", "motor_temp"] as const
+              ).map((field, i) => {
+                const values = history.map((row) => row[field]);
+                const lo = Math.min(...values, v[field]),
+                  hi = Math.max(...values, v[field]);
+                const times = history.map((row) => Date.parse(row.timestamp));
+                const path = values
+                  .map(
+                    (n, j) =>
+                      (!j || times[j] - times[j - 1] > 8000 ? "M" : "L") +
+                      (500 * (times[j] - times[0])) /
+                        Math.max(1, times[times.length - 1] - times[0]) +
+                      " " +
+                      (115 - (105 * (n - lo)) / (hi - lo || 1)),
+                  )
+                  .join(" ");
+                const color = ["#1566ca", "#008c73", "#bf6912", "#7751be"][i];
+                return (
+                  <div className="panel plot" key={field}>
+                    <section>
+                      <h2>
+                        {
+                          [
+                            "Speed",
+                            "Battery charge",
+                            "Battery temperature",
+                            "Motor temperature",
+                          ][i]
+                        }
+                      </h2>
+                      <b style={{ color }}>
+                        {v[field]} {["mph", "%", "°C", "°C"][i]}
+                      </b>
+                    </section>
+                    {values.length > 1 ? (
+                      <>
+                        <svg
+                          viewBox="0 0 500 125"
+                          preserveAspectRatio="none"
+                          aria-label={field + " history"}
+                        >
+                          <path
+                            d={path}
+                            stroke={color}
+                            strokeWidth="2.5"
+                            fill="none"
+                          />
+                        </svg>
+                        <section>
+                          <span>{new Date(times[0]).toLocaleTimeString()}</span>
+                          <span>
+                            {lo} – {hi}
+                          </span>
+                          <span>
+                            {new Date(
+                              times[times.length - 1],
+                            ).toLocaleTimeString()}
+                          </span>
+                        </section>
+                      </>
+                    ) : (
+                      <p>Waiting for samples…</p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </>
+        )}
       </main>
     </>
   );
